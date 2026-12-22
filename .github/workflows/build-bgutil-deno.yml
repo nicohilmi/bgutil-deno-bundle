@@ -1,0 +1,404 @@
+name: Build BgUtil Deno Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      bgutil_version:
+        description: "Tag versi resmi Brainicism/bgutil-ytdlp-pot-provider"
+        required: true
+        default: "2.0.2"
+        type: string
+      run_smoke_test:
+        description: "Jalankan uji nyala server & cek /ping sebelum rilis"
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: "Terbitkan otomatis ke GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+
+# Prinsip least-privilege: default tanpa akses tulis
+permissions: {}
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            archive_ext: zip
+          - os: ubuntu-24.04
+            target: linux-x64
+            archive_ext: tar.gz
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Setup Deno 2.x
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Clone sumber Brainicism/bgutil-ytdlp-pot-provider
+        shell: bash
+        env:
+          BGUTIL_VERSION: ${{ inputs.bgutil_version }}
+        run: |
+          echo "Deno version:"
+          deno --version
+          git -c core.autocrlf=false clone --depth 1 --single-branch --branch "$BGUTIL_VERSION" \
+            https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git bgutil-src
+
+      - name: Install dependensi dengan layout hoisted (tanpa symlink isolated)
+        shell: bash
+        working-directory: bgutil-src/server
+        run: |
+          echo "Isi direktori server sebelum install:"
+          ls -la
+          # Gunakan --frozen untuk menjaga konsistensi lockfile.
+          # Jika format deno.lock upstream tidak cocok dengan versi Deno runner terbaru,
+          # ubah ke install tanpa --frozen (lihat bagian Troubleshooting).
+          deno install --allow-scripts=npm:canvas \
+            --node-modules-dir=manual \
+            --node-modules-linker=hoisted \
+            --frozen
+
+      - name: Smoke test server HTTP (/ping)
+        if: ${{ inputs.run_smoke_test }}
+        shell: bash
+        env:
+          BGUTIL_VERSION: ${{ inputs.bgutil_version }}
+        run: |
+          LOG_FILE="$PWD/bgutil-smoke.log"
+          cd bgutil-src/server/node_modules
+          deno run --allow-env --allow-net --allow-ffi=. --allow-read=. ../src/main.ts \
+            --host 127.0.0.1 --port 4416 > "$LOG_FILE" 2>&1 &
+          SERVER_PID=$!
+
+          cleanup() {
+            kill "$SERVER_PID" 2>/dev/null || true
+            wait "$SERVER_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          READY=0
+          for i in $(seq 1 30); do
+            if RESP=$(curl -fsS http://127.0.0.1:4416/ping 2>/dev/null); then
+              echo "Respons /ping (detik ke-$i): $RESP"
+              echo "$RESP" | grep -F "$BGUTIL_VERSION" >/dev/null || {
+                echo "PERINGATAN: String versi $BGUTIL_VERSION tidak ditemukan di respons /ping"
+                cat "$LOG_FILE"
+                exit 1
+              }
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "GAGAL: Server tidak merespons /ping dalam 30 detik."
+            echo "=== Log Server ==="
+            cat "$LOG_FILE"
+            exit 1
+          fi
+          echo "Smoke test berhasil."
+
+      - name: Susun folder distribusi, lisensi GPL-3.0, dan arsipkan
+        shell: bash
+        env:
+          BGUTIL_VERSION: ${{ inputs.bgutil_version }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        run: |
+          OUT="bgutil-server-v${BGUTIL_VERSION}-${TARGET}"
+          mkdir -p "$OUT/server"
+          mkdir -p dist
+
+          cp -r bgutil-src/server/src "$OUT/server/"
+          cp -r bgutil-src/server/node_modules "$OUT/server/"
+
+          for f in package.json package-lock.json deno.json deno.jsonc deno.lock; do
+            if [ -f "bgutil-src/server/$f" ]; then
+              cp "bgutil-src/server/$f" "$OUT/server/"
+            fi
+          done
+
+          if [ -f bgutil-src/LICENSE ]; then
+            cp bgutil-src/LICENSE "$OUT/"
+          fi
+          echo "$BGUTIL_VERSION" > "$OUT/VERSION.txt"
+
+          if [ "$ARCHIVE_EXT" = "zip" ]; then
+            if command -v 7z >/dev/null 2>&1; then
+              echo "Mengarsipkan dengan 7z (PATH)..."
+              7z a -tzip "dist/${OUT}.zip" "$OUT"
+            elif [ -x "/c/Program Files/7-Zip/7z.exe" ]; then
+              echo "Mengarsipkan dengan C:/Program Files/7-Zip/7z.exe..."
+              "/c/Program Files/7-Zip/7z.exe" a -tzip "dist/${OUT}.zip" "$OUT"
+            else
+              echo "Mengarsipkan dengan PowerShell Compress-Archive..."
+              pwsh -NoProfile -Command "Compress-Archive -Path '${OUT}' -DestinationPath 'dist/${OUT}.zip' -CompressionLevel Optimal -Force"
+            fi
+          else
+            echo "Mengarsipkan dengan tar.gz..."
+            tar -czf "dist/${OUT}.tar.gz" "$OUT"
+          fi
+
+          ls -lh dist/
+
+      - name: Unggah artefak sementara (otomatis terhapus 1 hari)
+        uses: actions/upload-artifact@v7
+        with:
+          name: bundle-${{ matrix.target }}
+          path: dist/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Unduh semua artefak build ke folder dist/
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Buat SHA256SUMS.txt gabungan
+        shell: bash
+        working-directory: dist
+        run: |
+          ls -lh
+          sha256sum bgutil-server-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Buat atau perbarui GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ inputs.bgutil_version }}
+          name: BgUtil Deno Server v${{ inputs.bgutil_version }}
+          body: |
+            Arsip siap pakai HTTP server `bgutil-ytdlp-pot-provider` v${{ inputs.bgutil_version }} untuk runtime **Deno 2.x** (layout `node_modules` *hoisted*, sudah lolos uji `/ping` di GitHub Actions).
+
+            - **Pasangan wajib di sisi Python:** `bgutil-ytdlp-pot-provider==${{ inputs.bgutil_version }}`
+            - **Cara menjalankan:** Arahkan *working directory* (`cwd`) ke folder `server/node_modules`, lalu jalankan:
+              `deno run --allow-env --allow-net --allow-ffi=. --allow-read=. ../src/main.ts --host 127.0.0.1 --port 4416`
+            - **Verifikasi integritas:** Cocokkan hash dengan `SHA256SUMS.txt`.
+            - **Sumber asli (GPL-3.0):** https://github.com/Brainicism/bgutil-ytdlp-pot-provider/tree/${{ inputs.bgutil_version }}
+          files: |
+            dist/bgutil-server-*
+            dist/SHA256SUMS.txt
+name: Build BgUtil Deno Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      bgutil_version:
+        description: "Tag versi resmi Brainicism/bgutil-ytdlp-pot-provider"
+        required: true
+        default: "2.0.2"
+        type: string
+      run_smoke_test:
+        description: "Jalankan uji nyala server & cek /ping sebelum rilis"
+        required: false
+        default: true
+        type: boolean
+      publish_release:
+        description: "Terbitkan otomatis ke GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+
+# Prinsip least-privilege: default tanpa akses tulis
+permissions: {}
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+            archive_ext: zip
+          - os: ubuntu-24.04
+            target: linux-x64
+            archive_ext: tar.gz
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Setup Deno 2.x
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Clone sumber Brainicism/bgutil-ytdlp-pot-provider
+        shell: bash
+        env:
+          BGUTIL_VERSION: ${{ inputs.bgutil_version }}
+        run: |
+          echo "Deno version:"
+          deno --version
+          git -c core.autocrlf=false clone --depth 1 --single-branch --branch "$BGUTIL_VERSION" \
+            https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git bgutil-src
+
+      - name: Install dependensi dengan layout hoisted (tanpa symlink isolated)
+        shell: bash
+        working-directory: bgutil-src/server
+        run: |
+          echo "Isi direktori server sebelum install:"
+          ls -la
+          # Gunakan --frozen untuk menjaga konsistensi lockfile.
+          # Jika format deno.lock upstream tidak cocok dengan versi Deno runner terbaru,
+          # ubah ke install tanpa --frozen (lihat bagian Troubleshooting).
+          deno install --allow-scripts=npm:canvas \
+            --node-modules-dir=manual \
+            --node-modules-linker=hoisted \
+            --frozen
+
+      - name: Smoke test server HTTP (/ping)
+        if: ${{ inputs.run_smoke_test }}
+        shell: bash
+        env:
+          BGUTIL_VERSION: ${{ inputs.bgutil_version }}
+        run: |
+          LOG_FILE="$PWD/bgutil-smoke.log"
+          cd bgutil-src/server/node_modules
+          deno run --allow-env --allow-net --allow-ffi=. --allow-read=. ../src/main.ts \
+            --host 127.0.0.1 --port 4416 > "$LOG_FILE" 2>&1 &
+          SERVER_PID=$!
+
+          cleanup() {
+            kill "$SERVER_PID" 2>/dev/null || true
+            wait "$SERVER_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          READY=0
+          for i in $(seq 1 30); do
+            if RESP=$(curl -fsS http://127.0.0.1:4416/ping 2>/dev/null); then
+              echo "Respons /ping (detik ke-$i): $RESP"
+              echo "$RESP" | grep -F "$BGUTIL_VERSION" >/dev/null || {
+                echo "PERINGATAN: String versi $BGUTIL_VERSION tidak ditemukan di respons /ping"
+                cat "$LOG_FILE"
+                exit 1
+              }
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "GAGAL: Server tidak merespons /ping dalam 30 detik."
+            echo "=== Log Server ==="
+            cat "$LOG_FILE"
+            exit 1
+          fi
+          echo "Smoke test berhasil."
+
+      - name: Susun folder distribusi, lisensi GPL-3.0, dan arsipkan
+        shell: bash
+        env:
+          BGUTIL_VERSION: ${{ inputs.bgutil_version }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        run: |
+          OUT="bgutil-server-v${BGUTIL_VERSION}-${TARGET}"
+          mkdir -p "$OUT/server"
+          mkdir -p dist
+
+          cp -r bgutil-src/server/src "$OUT/server/"
+          cp -r bgutil-src/server/node_modules "$OUT/server/"
+
+          for f in package.json package-lock.json deno.json deno.jsonc deno.lock; do
+            if [ -f "bgutil-src/server/$f" ]; then
+              cp "bgutil-src/server/$f" "$OUT/server/"
+            fi
+          done
+
+          if [ -f bgutil-src/LICENSE ]; then
+            cp bgutil-src/LICENSE "$OUT/"
+          fi
+          echo "$BGUTIL_VERSION" > "$OUT/VERSION.txt"
+
+          if [ "$ARCHIVE_EXT" = "zip" ]; then
+            if command -v 7z >/dev/null 2>&1; then
+              echo "Mengarsipkan dengan 7z (PATH)..."
+              7z a -tzip "dist/${OUT}.zip" "$OUT"
+            elif [ -x "/c/Program Files/7-Zip/7z.exe" ]; then
+              echo "Mengarsipkan dengan C:/Program Files/7-Zip/7z.exe..."
+              "/c/Program Files/7-Zip/7z.exe" a -tzip "dist/${OUT}.zip" "$OUT"
+            else
+              echo "Mengarsipkan dengan PowerShell Compress-Archive..."
+              pwsh -NoProfile -Command "Compress-Archive -Path '${OUT}' -DestinationPath 'dist/${OUT}.zip' -CompressionLevel Optimal -Force"
+            fi
+          else
+            echo "Mengarsipkan dengan tar.gz..."
+            tar -czf "dist/${OUT}.tar.gz" "$OUT"
+          fi
+
+          ls -lh dist/
+
+      - name: Unggah artefak sementara (otomatis terhapus 1 hari)
+        uses: actions/upload-artifact@v7
+        with:
+          name: bundle-${{ matrix.target }}
+          path: dist/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Unduh semua artefak build ke folder dist/
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Buat SHA256SUMS.txt gabungan
+        shell: bash
+        working-directory: dist
+        run: |
+          ls -lh
+          sha256sum bgutil-server-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Buat atau perbarui GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: v${{ inputs.bgutil_version }}
+          name: BgUtil Deno Server v${{ inputs.bgutil_version }}
+          body: |
+            Arsip siap pakai HTTP server `bgutil-ytdlp-pot-provider` v${{ inputs.bgutil_version }} untuk runtime **Deno 2.x** (layout `node_modules` *hoisted*, sudah lolos uji `/ping` di GitHub Actions).
+
+            - **Pasangan wajib di sisi Python:** `bgutil-ytdlp-pot-provider==${{ inputs.bgutil_version }}`
+            - **Cara menjalankan:** Arahkan *working directory* (`cwd`) ke folder `server/node_modules`, lalu jalankan:
+              `deno run --allow-env --allow-net --allow-ffi=. --allow-read=. ../src/main.ts --host 127.0.0.1 --port 4416`
+            - **Verifikasi integritas:** Cocokkan hash dengan `SHA256SUMS.txt`.
+            - **Sumber asli (GPL-3.0):** https://github.com/Brainicism/bgutil-ytdlp-pot-provider/tree/${{ inputs.bgutil_version }}
+          files: |
+            dist/bgutil-server-*
+            dist/SHA256SUMS.txt
