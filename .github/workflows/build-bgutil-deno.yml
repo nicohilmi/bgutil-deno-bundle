@@ -14,7 +14,7 @@ on:
         default: true
         type: boolean
       publish_release:
-    description: "Automatically publish to GitHub Releases"
+        description: "Automatically publish to GitHub Releases"
         required: false
         default: true
         type: boolean
