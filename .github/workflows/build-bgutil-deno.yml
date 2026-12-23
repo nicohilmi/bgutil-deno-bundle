@@ -4,23 +4,27 @@ on:
   workflow_dispatch:
     inputs:
       bgutil_version:
-        description: "Tag versi resmi Brainicism/bgutil-ytdlp-pot-provider"
+        description: "Official version tag of Brainicism/bgutil-ytdlp-pot-provider"
         required: true
         default: "2.0.2"
         type: string
       run_smoke_test:
-        description: "Jalankan uji nyala server & cek /ping sebelum rilis"
+        description: "Run server startup smoke test and /ping check before release"
         required: false
         default: true
         type: boolean
       publish_release:
-        description: "Terbitkan otomatis ke GitHub Releases"
+    description: "Automatically publish to GitHub Releases"
         required: false
         default: true
         type: boolean
 
-# Prinsip least-privilege: default tanpa akses tulis
+# Least-privilege principle: no write access by default
 permissions: {}
+
+concurrency:
+  group: bgutil-release-${{ inputs.bgutil_version }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -39,12 +43,23 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
+      - name: Validate bgutil_version input format
+        shell: bash
+        env:
+          BGUTIL_VERSION: ${{ inputs.bgutil_version }}
+        run: |
+          if [[ ! "$BGUTIL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "ERROR: bgutil_version must not have a v prefix and must match the version format: $BGUTIL_VERSION"
+            exit 1
+          fi
+          echo "Valid bgutil_version: $BGUTIL_VERSION"
+
       - name: Setup Deno 2.x
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
-      - name: Clone sumber Brainicism/bgutil-ytdlp-pot-provider
+      - name: Clone Brainicism/bgutil-ytdlp-pot-provider source
         shell: bash
         env:
           BGUTIL_VERSION: ${{ inputs.bgutil_version }}
@@ -54,62 +69,55 @@ jobs:
           git -c core.autocrlf=false clone --depth 1 --single-branch --branch "$BGUTIL_VERSION" \
             https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git bgutil-src
 
-      - name: Install dependensi dengan layout hoisted (tanpa symlink isolated)
+      - name: Install dependencies with hoisted layout (no isolated symlinks)
         shell: bash
         working-directory: bgutil-src/server
         run: |
-          echo "Isi direktori server sebelum install:"
+          echo "Contents of server directory before install:"
           ls -la
-          # Gunakan --frozen untuk menjaga konsistensi lockfile.
-          # Jika format deno.lock upstream tidak cocok dengan versi Deno runner terbaru,
-          # ubah ke install tanpa --frozen (lihat bagian Troubleshooting).
+          # Use --frozen to keep lockfile consistency.
+          # If the upstream deno.lock format does not match the latest runner Deno version,
+          # switch to install without --frozen (see Troubleshooting).
           deno install --allow-scripts=npm:canvas \
             --node-modules-dir=manual \
             --node-modules-linker=hoisted \
             --frozen
 
-      - name: Smoke test server HTTP (/ping)
-        if: ${{ inputs.run_smoke_test }}
+      - name: Verify canvas.node and Linux library info
         shell: bash
+        working-directory: bgutil-src/server
         env:
-          BGUTIL_VERSION: ${{ inputs.bgutil_version }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
         run: |
-          LOG_FILE="$PWD/bgutil-smoke.log"
-          cd bgutil-src/server/node_modules
-          deno run --allow-env --allow-net --allow-ffi=. --allow-read=. ../src/main.ts \
-            --host 127.0.0.1 --port 4416 > "$LOG_FILE" 2>&1 &
-          SERVER_PID=$!
+          echo "Deno version:"
+          deno --version
 
-          cleanup() {
-            kill "$SERVER_PID" 2>/dev/null || true
-            wait "$SERVER_PID" 2>/dev/null || true
-          }
-          trap cleanup EXIT
-
-          READY=0
-          for i in $(seq 1 30); do
-            if RESP=$(curl -fsS http://127.0.0.1:4416/ping 2>/dev/null); then
-              echo "Respons /ping (detik ke-$i): $RESP"
-              echo "$RESP" | grep -F "$BGUTIL_VERSION" >/dev/null || {
-                echo "PERINGATAN: String versi $BGUTIL_VERSION tidak ditemukan di respons /ping"
-                cat "$LOG_FILE"
-                exit 1
-              }
-              READY=1
-              break
-            fi
-            sleep 1
-          done
-
-          if [ "$READY" -ne 1 ]; then
-            echo "GAGAL: Server tidak merespons /ping dalam 30 detik."
-            echo "=== Log Server ==="
-            cat "$LOG_FILE"
+          CANVAS_NODE="node_modules/canvas/build/Release/canvas.node"
+          if [ ! -f "$CANVAS_NODE" ]; then
+            echo "ERROR: File $CANVAS_NODE not found."
             exit 1
           fi
-          echo "Smoke test berhasil."
+          ls -lh "$CANVAS_NODE"
 
-      - name: Susun folder distribusi, lisensi GPL-3.0, dan arsipkan
+          if [ "$ARCHIVE_EXT" = "tar.gz" ]; then
+            echo "=== ldd canvas.node ==="
+            LDD_OUT=$(ldd "$CANVAS_NODE")
+            echo "$LDD_OUT"
+            if echo "$LDD_OUT" | grep -q "not found"; then
+              echo "ERROR: Missing library dependency detected for $CANVAS_NODE."
+              exit 1
+            fi
+
+            echo "=== Highest GLIBC version required by canvas.node ==="
+            GLIBC_LIST=$(readelf -V "$CANVAS_NODE" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sort -Vu || true)
+            if [ -n "$GLIBC_LIST" ]; then
+              echo "$GLIBC_LIST" | tail -n 1
+            else
+              echo "No GLIBC_ symbols found in $CANVAS_NODE."
+            fi
+          fi
+
+      - name: Assemble distribution folder, GPL-3.0 license, and archive
         shell: bash
         env:
           BGUTIL_VERSION: ${{ inputs.bgutil_version }}
@@ -136,23 +144,241 @@ jobs:
 
           if [ "$ARCHIVE_EXT" = "zip" ]; then
             if command -v 7z >/dev/null 2>&1; then
-              echo "Mengarsipkan dengan 7z (PATH)..."
+              echo "Archiving with 7z (PATH)..."
               7z a -tzip "dist/${OUT}.zip" "$OUT"
             elif [ -x "/c/Program Files/7-Zip/7z.exe" ]; then
-              echo "Mengarsipkan dengan C:/Program Files/7-Zip/7z.exe..."
+              echo "Archiving with C:/Program Files/7-Zip/7z.exe..."
               "/c/Program Files/7-Zip/7z.exe" a -tzip "dist/${OUT}.zip" "$OUT"
             else
-              echo "Mengarsipkan dengan PowerShell Compress-Archive..."
+              echo "Archiving with PowerShell Compress-Archive..."
               pwsh -NoProfile -Command "Compress-Archive -Path '${OUT}' -DestinationPath 'dist/${OUT}.zip' -CompressionLevel Optimal -Force"
             fi
           else
-            echo "Mengarsipkan dengan tar.gz..."
+            echo "Archiving with tar.gz..."
             tar -czf "dist/${OUT}.tar.gz" "$OUT"
           fi
 
           ls -lh dist/
 
-      - name: Unggah artefak sementara (otomatis terhapus 1 hari)
+      - name: Smoke test extracted archive (Linux)
+        if: ${{ inputs.run_smoke_test && matrix.archive_ext == 'tar.gz' }}
+        shell: bash
+        env:
+          BGUTIL_VERSION: ${{ inputs.bgutil_version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          OUT="bgutil-server-v${BGUTIL_VERSION}-${TARGET}"
+          ARCHIVE_PATH="$PWD/dist/${OUT}.tar.gz"
+          SMOKE_ROOT=$(mktemp -d)
+          LOG_FILE="$SMOKE_ROOT/bgutil-smoke.log"
+          CHECK_SCRIPT="$SMOKE_ROOT/check_canvas.mjs"
+          SERVER_PID=""
+
+          cleanup() {
+            if [ -n "$SERVER_PID" ]; then
+              kill "$SERVER_PID" 2>/dev/null || true
+              wait "$SERVER_PID" 2>/dev/null || true
+            fi
+            rm -rf "$SMOKE_ROOT"
+          }
+          trap cleanup EXIT
+
+          tar -xzf "$ARCHIVE_PATH" -C "$SMOKE_ROOT"
+          NODE_MODULES="$SMOKE_ROOT/$OUT/server/node_modules"
+
+          cat <<'EOF' > "$CHECK_SCRIPT"
+          import { createRequire } from "node:module";
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+
+          const require = createRequire(pathToFileURL(path.join(Deno.cwd(), "package.json")).href);
+          const { createCanvas } = require("./canvas");
+          const canvas = createCanvas(1, 1);
+          if (canvas.width !== 1 || canvas.height !== 1) {
+            throw new Error(`Unexpected canvas dimensions: ${canvas.width}x${canvas.height}`);
+          }
+          console.log(`Canvas OK: ${canvas.width}x${canvas.height}`);
+          EOF
+
+          cd "$NODE_MODULES"
+          echo "Testing native canvas addon load..."
+          deno run --no-prompt --allow-env --allow-ffi=. --allow-read=. "$CHECK_SCRIPT"
+
+          deno run --no-prompt --allow-env --allow-net --allow-ffi=. --allow-read=. ../src/main.ts \
+            --host 127.0.0.1 --port 4416 > "$LOG_FILE" 2>&1 &
+          SERVER_PID=$!
+
+          READY=0
+          RESP=""
+          for i in $(seq 1 30); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "ERROR: Server process exited before /ping became ready."
+              echo "=== Server Log ==="
+              cat "$LOG_FILE"
+              exit 1
+            fi
+            if RESP=$(curl -fsS http://127.0.0.1:4416/ping 2>/dev/null); then
+              echo "/ping response (second $i): $RESP"
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "ERROR: Server did not respond to /ping within 30 seconds."
+            echo "=== Server Log ==="
+            cat "$LOG_FILE"
+            exit 1
+          fi
+
+          ACTUAL_VERSION=$(printf '%s' "$RESP" | jq -er '.version')
+          if [ "$ACTUAL_VERSION" != "$BGUTIL_VERSION" ]; then
+            echo "ERROR: /ping version field mismatch. Expected: $BGUTIL_VERSION, got: $ACTUAL_VERSION"
+            cat "$LOG_FILE"
+            exit 1
+          fi
+
+          echo "Linux smoke test passed."
+
+      - name: Smoke test extracted archive (Windows)
+        if: ${{ inputs.run_smoke_test && matrix.archive_ext == 'zip' }}
+        shell: pwsh
+        env:
+          BGUTIL_VERSION: ${{ inputs.bgutil_version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bgutilVersion = $env:BGUTIL_VERSION
+          $target = $env:TARGET
+          $out = "bgutil-server-v$bgutilVersion-$target"
+          $zipPath = (Resolve-Path "dist/$out.zip").Path
+          $smokeRoot = Join-Path $env:RUNNER_TEMP "bgutil smoke test"
+          $logOut = Join-Path $smokeRoot "bgutil-smoke.out.log"
+          $logErr = Join-Path $smokeRoot "bgutil-smoke.err.log"
+          $checkScript = Join-Path $smokeRoot "check_canvas.mjs"
+          $proc = $null
+
+          try {
+            if (Test-Path $smokeRoot) {
+              Remove-Item -Recurse -Force $smokeRoot
+            }
+            New-Item -ItemType Directory -Path $smokeRoot | Out-Null
+
+            if (Get-Command 7z -ErrorAction SilentlyContinue) {
+              7z x -y "-o$smokeRoot" "$zipPath"
+              if ($LASTEXITCODE -ne 0) {
+                throw "7z extraction failed with exit code $LASTEXITCODE"
+              }
+            } elseif (Test-Path "C:\Program Files\7-Zip\7z.exe") {
+              & "C:\Program Files\7-Zip\7z.exe" x -y "-o$smokeRoot" "$zipPath"
+              if ($LASTEXITCODE -ne 0) {
+                throw "7-Zip extraction failed with exit code $LASTEXITCODE"
+              }
+            } else {
+              Expand-Archive -Path $zipPath -DestinationPath $smokeRoot -Force
+            }
+
+          @'
+          import { createRequire } from "node:module";
+          import path from "node:path";
+          import { pathToFileURL } from "node:url";
+
+          const require = createRequire(pathToFileURL(path.join(Deno.cwd(), "package.json")).href);
+          const { createCanvas } = require("./canvas");
+          const canvas = createCanvas(1, 1);
+          if (canvas.width !== 1 || canvas.height !== 1) {
+            throw new Error(`Unexpected canvas dimensions: ${canvas.width}x${canvas.height}`);
+          }
+          console.log(`Canvas OK: ${canvas.width}x${canvas.height}`);
+          '@ | Set-Content -Path $checkScript -Encoding utf8NoBOM
+
+            $nodeModules = Join-Path $smokeRoot "$out/server/node_modules"
+            $denoPath = (Get-Command deno -ErrorAction Stop).Source
+
+            Push-Location $nodeModules
+            try {
+              Write-Host "Testing native canvas addon load..."
+              & $denoPath run --no-prompt --allow-env --allow-ffi=. --allow-read=. $checkScript
+              if ($LASTEXITCODE -ne 0) {
+                throw "Canvas load test failed with exit code $LASTEXITCODE"
+              }
+            } finally {
+              Pop-Location
+            }
+
+            $serverArgs = @(
+              "run",
+              "--no-prompt",
+              "--allow-env",
+              "--allow-net",
+              "--allow-ffi=.",
+              "--allow-read=.",
+              "../src/main.ts",
+              "--host",
+              "127.0.0.1",
+              "--port",
+              "4416"
+            )
+            $proc = Start-Process -FilePath $denoPath `
+              -ArgumentList $serverArgs `
+              -WorkingDirectory $nodeModules `
+              -RedirectStandardOutput $logOut `
+              -RedirectStandardError $logErr `
+              -NoNewWindow `
+              -PassThru
+
+            $ready = $false
+            $rawResp = ""
+            for ($i = 1; $i -le 30; $i++) {
+              if ($proc.HasExited) {
+                Write-Host "=== Server Log (stdout) ==="
+                if (Test-Path $logOut) { Get-Content $logOut }
+                Write-Host "=== Server Log (stderr) ==="
+                if (Test-Path $logErr) { Get-Content $logErr }
+                throw "Deno process exited before /ping became ready (exit code: $($proc.ExitCode))."
+              }
+              try {
+                $webResp = Invoke-WebRequest -Uri "http://127.0.0.1:4416/ping" -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
+                $rawResp = $webResp.Content
+                Write-Host "/ping response (second $i): $rawResp"
+                $ready = $true
+                break
+              } catch {
+                Start-Sleep -Seconds 1
+              }
+            }
+
+            if (-not $ready) {
+              Write-Host "=== Server Log (stdout) ==="
+              if (Test-Path $logOut) { Get-Content $logOut }
+              Write-Host "=== Server Log (stderr) ==="
+              if (Test-Path $logErr) { Get-Content $logErr }
+              throw "Server did not respond to /ping within 30 seconds."
+            }
+
+            $parsed = $rawResp | ConvertFrom-Json -ErrorAction Stop
+            $actualVersion = [string]$parsed.version
+            if ($actualVersion -ne $bgutilVersion) {
+              Write-Host "=== Server Log (stdout) ==="
+              if (Test-Path $logOut) { Get-Content $logOut }
+              Write-Host "=== Server Log (stderr) ==="
+              if (Test-Path $logErr) { Get-Content $logErr }
+              throw "/ping version field mismatch. Expected: $bgutilVersion, got: $actualVersion"
+            }
+
+            Write-Host "Windows smoke test passed."
+          } finally {
+            if ($proc -and !$proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force
+              $proc.WaitForExit(5000) | Out-Null
+            }
+            if (Test-Path $smokeRoot) {
+              Remove-Item -Recurse -Force $smokeRoot -ErrorAction SilentlyContinue
+            }
+          }
+
+      - name: Upload temporary artifacts (auto-deleted after 1 day)
         uses: actions/upload-artifact@v7
         with:
           name: bundle-${{ matrix.target }}
@@ -170,13 +396,13 @@ jobs:
       contents: write
 
     steps:
-      - name: Unduh semua artefak build ke folder dist/
+      - name: Download all build artifacts into dist/
         uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
-      - name: Buat SHA256SUMS.txt gabungan
+      - name: Generate combined SHA256SUMS.txt
         shell: bash
         working-directory: dist
         run: |
@@ -184,19 +410,23 @@ jobs:
           sha256sum bgutil-server-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Buat atau perbarui GitHub Release
+      - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ inputs.bgutil_version }}
           name: BgUtil Deno Server v${{ inputs.bgutil_version }}
+          # Warning: do not re-run with run_smoke_test: false on an already published stable tag
+          # as it can overwrite already tested assets.
+          prerelease: ${{ !inputs.run_smoke_test }}
           body: |
-            Arsip siap pakai HTTP server `bgutil-ytdlp-pot-provider` v${{ inputs.bgutil_version }} untuk runtime **Deno 2.x** (layout `node_modules` *hoisted*, sudah lolos uji `/ping` di GitHub Actions).
+            Ready-to-use HTTP server archive for `bgutil-ytdlp-pot-provider` v${{ inputs.bgutil_version }} on the **Deno 2.x** runtime (*hoisted* `node_modules` layout, passed `/ping` test on GitHub Actions).
 
-            - **Pasangan wajib di sisi Python:** `bgutil-ytdlp-pot-provider==${{ inputs.bgutil_version }}`
-            - **Cara menjalankan:** Arahkan *working directory* (`cwd`) ke folder `server/node_modules`, lalu jalankan:
-              `deno run --allow-env --allow-net --allow-ffi=. --allow-read=. ../src/main.ts --host 127.0.0.1 --port 4416`
-            - **Verifikasi integritas:** Cocokkan hash dengan `SHA256SUMS.txt`.
-            - **Sumber asli (GPL-3.0):** https://github.com/Brainicism/bgutil-ytdlp-pot-provider/tree/${{ inputs.bgutil_version }}
+            - **Required matching Python package:** `bgutil-ytdlp-pot-provider==${{ inputs.bgutil_version }}`
+            - **Linux compatibility:** The Linux bundle supports glibc-based systems only (Alpine/musl is not supported).
+            - **How to run:** Set the *working directory* (`cwd`) to `server/node_modules`, then run:
+              `deno run --no-prompt --allow-env --allow-net --allow-ffi=. --allow-read=. ../src/main.ts --host 127.0.0.1 --port 4416`
+            - **Integrity check:** Verify the archive hash against `SHA256SUMS.txt`.
+            - **Upstream source (GPL-3.0):** https://github.com/Brainicism/bgutil-ytdlp-pot-provider/tree/${{ inputs.bgutil_version }}
           files: |
             dist/bgutil-server-*
             dist/SHA256SUMS.txt
